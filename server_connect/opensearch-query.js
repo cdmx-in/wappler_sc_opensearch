@@ -4,6 +4,8 @@ const { Client } = require('@opensearch-project/opensearch');
 const opsUser = process.env.OPS_USERNAME;
 const opsPass = process.env.OPS_PASSWORD;
 const opsUrl = process.env.OPS_URL;
+// default index.max_result_window, the most one search can return
+const PAGE_SIZE = 10000;
 
 exports.ops_query = async function (options) {
   const timestampField = this.parse(options.timestampField) || '@timestamp';
@@ -101,39 +103,38 @@ exports.ops_query = async function (options) {
     body._source = this.parse(options.output_fields).split(',');
   }
   try {
-    const initialResponse = await opensearchClient.transport.request({
-      method: 'POST',
-      path: '/_search',
-      querystring: {
-        scroll: '1m',
-        size: 1000,
-      },
-      body: body,
+    // Without an index the search runs over every index in the cluster
+    if (!indexName) throw new Error('index is required');
+
+    let response = await opensearchClient.search({
+      index: indexName, size: PAGE_SIZE, track_total_hits: true, body,
     });
-    let hits = initialResponse.body.hits.hits.map(hit => hit._source);
-    let scrollId = initialResponse.body._scroll_id;
+    let hits = response.body.hits.hits;
 
-    while (hits.length < initialResponse.body.hits.total.value) {
-      const scrollResponse = await opensearchClient.transport.request({
-        method: 'POST',
-        path: '/_search/scroll',
-        body: {
-          scroll: '1m',
-          scroll_id: scrollId,
-        },
+    // A scroll holds a context on every shard and the cluster limits how many can be
+    // open, so only use one when the result does not fit in a single page
+    if (response.body.hits.total.value > hits.length) {
+      response = await opensearchClient.search({
+        index: indexName, size: PAGE_SIZE, scroll: '1m', body,
       });
-
-      hits = hits.concat(scrollResponse.body.hits.hits.map(hit => hit._source));
-      scrollId = scrollResponse.body._scroll_id;
+      hits = response.body.hits.hits;
+      try {
+        let page = hits;
+        while (page.length) {
+          response = await opensearchClient.scroll({
+            body: { scroll: '1m', scroll_id: response.body._scroll_id },
+          });
+          page = response.body.hits.hits;
+          hits = hits.concat(page);
+        }
+      } finally {
+        await opensearchClient
+          .clearScroll({ body: { scroll_id: response.body._scroll_id } })
+          .catch(console.error);
+      }
     }
 
-    await opensearchClient.transport.request({
-      method: 'DELETE',
-      path: '/_search/scroll',
-      body: { scroll_id: scrollId },
-    });
-
-    return hits;
+    return hits.map(hit => hit._source);
   } catch (error) {
     console.error(error);
     throw new Error(error);
